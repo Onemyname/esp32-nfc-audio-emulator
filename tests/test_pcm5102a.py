@@ -37,6 +37,16 @@ class PinLevel(unittest.TestCase):
         self.assertTrue(dac.low_bits_used(16))
         self.assertFalse(dac.compare(frames, bits=16))
 
+    def test_24_bit_samples_in_32_bit_slots(self):
+        dac, frames = Pcm5102a(), noise(300, bits=24)
+        I2sTransmitter(dac, 44100, data_bits=24).send(frames, 0)
+        self.assertTrue(dac.compare(frames, bits=24))
+        self.assertFalse(dac.low_bits_used(24))
+        self.assertTrue(dac.low_bits_used(16))
+        buffer = io.BytesIO()
+        dac.write_wav(buffer, bits=24)
+        self.assertEqual(buffer.getvalue(), wav_bytes(44100, frames, 24))
+
     def test_16_bit_slots_give_bck_32_fs(self):
         dac, frames = Pcm5102a(), noise(300)
         I2sTransmitter(dac, 48000, slot_bits=16).send(frames, 0)

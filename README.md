@@ -73,6 +73,10 @@ check the C++ itself, the compiler, RTOS task timing, or the libraries.
 PCM5102A, microSD, turntable motor). `run_scenario.py` prints the serial log,
 the DAC events and a summary, and exits with 0 only if the stream received by
 the DAC equals the file on the card bit for bit.
+`check_firmware.py` runs seven checks of the same logic (start-up, album order,
+a tag on a turning platter with different periods and window widths, unknown
+tag, RF field handling, sleep paths, bit-exact audio) and prints a verdict for
+each; it takes a few minutes.
 
 The C-language Wokwi chips and a host build of real sketches are possible next
 steps; they are not part of this repository.
