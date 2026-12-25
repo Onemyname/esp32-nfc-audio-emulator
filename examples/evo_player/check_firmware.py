@@ -5,7 +5,7 @@
 ``--first-version`` runs the logic as it was before the fixes.
 
 Everything here exercises the Python port of the logic on the chip models, not
-the C++ of the sketch.
+the C++ of the sketch; ``check_native.py`` runs the same checks on the real C++.
 """
 
 from __future__ import annotations

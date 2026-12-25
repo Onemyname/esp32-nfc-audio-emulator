@@ -5,9 +5,14 @@ Software models of two chips that often sit next to an ESP32 in NFC audio player
 - **NXP PN532** NFC reader behind its **I2C** host interface;
 - **TI PCM5102A** audio DAC behind its **I2S** input.
 
-They let you test the logic of a firmware (what it sends to the reader, how it
-reacts to tags, what exactly reaches the DAC) on a PC, with virtual time and
-without any hardware. Pure Python 3.10+, standard library only, nothing to install.
+They let you test a firmware (what it sends to the reader, how it reacts to
+tags, what exactly reaches the DAC) on a PC, with virtual time and without any
+hardware. The models are pure Python 3.10+, standard library only.
+
+A firmware can be run on them in two ways: as a hand-made Python port of its
+logic (nothing to install), or as **the real C++ of the sketch and its
+libraries, compiled for the host** (needs a C++ compiler, see
+[Running the real C++](#running-the-real-c)).
 
 ```
 python -m unittest discover -s tests          # all tests, about 3 seconds
@@ -63,7 +68,8 @@ Three ways were considered:
 | Building the sketch for the host with Arduino stubs | mostly | a host C++ compiler |
 | **Protocol-level models in Python plus a port of the firmware logic** | **no** | **nothing** |
 
-This repository implements the third way. The control logic of a firmware is
+This repository implements the second and the third way. The second is
+described in [Running the real C++](#running-the-real-c). For the third, the control logic of a firmware is
 ported to Python on top of `Board`, and it talks to the chip models through a
 driver that behaves like the library the firmware uses. That checks state
 machines, command sequences, time-outs and the audio data path. It does not
@@ -80,8 +86,74 @@ platter) and prints a verdict for
 each; it takes a few minutes. `--first-version` runs the logic as it was before
 the fixes those checks led to.
 
-The C-language Wokwi chips and a host build of real sketches are possible next
-steps; they are not part of this repository.
+The C-language Wokwi chips are a possible next step; they are not part of this repository.
+
+## Running the real C++
+
+`native/hoststubs/` is a thin Arduino-ESP32 layer for the host: `Arduino.h`,
+`Wire`, `SPI`, `SD` (a folder of the PC), `Preferences`, `Serial`, GPIO, ADC,
+deep sleep, a co-operative FreeRTOS (tasks, delays, mutexes) on virtual time,
+and the ESP-IDF I2S "std" driver. `native/build.py` compiles a sketch and its
+libraries against it into one shared library; `nfc_audio_emu.native.NativeFirmware`
+loads it with `ctypes` and connects it to the models: every `Wire` transfer goes
+to the PN532 model, every frame that leaves the I2S driver goes to the PCM5102A
+model, `delay()` moves the virtual clock.
+
+```
+pip install ziglang          # a C++ compiler as a Python package; g++ or clang++ work too (--cxx)
+python examples/evo_player/check_native.py \
+    --sketch path/to/evo_player.ino \
+    --libdeps path/to/.pio/libdeps/<env> \
+    --arduino-core path/to/framework-arduinoespressif32
+```
+
+Nothing of the sketch, the libraries or the Arduino core is stored here; the
+paths are parameters (or `EMU_SKETCH`, `EMU_LIBDEPS`, `EMU_ARDUINO_CORE`). The
+same variables switch on `tests/test_native.py`; without them, or without a
+compiler, those tests are skipped. `ffmpeg` on the PATH adds the FLAC checks.
+
+What is real code in such a run, as built and run by the author (Windows,
+Zig 0.17 as the compiler, Arduino-ESP32 3.x, Adafruit PN532 1.3.4,
+ESP32-audioI2S 3.4.7):
+
+| Part | Status |
+| --- | --- |
+| The sketch | unmodified, included as it is |
+| Adafruit PN532 and Adafruit BusIO | unmodified |
+| ESP32-audioI2S: the whole `Audio` class with its task, file reader, WAV, FLAC, MP3, AAC, Opus and Vorbis decoders | compiled from the library folder; five lines that only GCC accepts are replaced in a build copy, they are listed in `SOURCE_FIXES` in `native/build.py` (none is in the FLAC or WAV path) |
+| `String`, `Print`, `Stream`, `FS`/`File` | the real files of the Arduino core |
+| `Wire`, `SD`, `Preferences`, GPIO, FreeRTOS, I2S driver, `esp_dsp`, network classes | stubs of this repository |
+
+The sample path is therefore real from the file on the card to the call of
+`i2s_channel_write()`: file reading, the decoder, volume, the library's own task.
+`check_native.py` compares what leaves the I2S driver with an independent decode
+of the same file by ffmpeg, bit for bit, for 16- and 24-bit FLAC and for WAV.
+
+The I2S driver stub keeps written frames in a queue as long as the DMA buffers
+of the real driver, lets them out at the sample rate, and reports frames that
+were still queued when the firmware disabled the channel. In ESP-IDF 5.5
+`i2s_channel_disable()` stops the DMA and resets the write position without
+playing the queued data, so such frames are not heard as intended; the stub
+counts them as dropped.
+
+What a host build still does not show:
+
+- **Timing of the processor.** Code takes no virtual time; only `delay()`,
+  blocking calls and bus transfers do. Decoding speed, task starvation, stack
+  sizes, watchdogs and memory limits are not checked. PSRAM is plain `malloc`.
+- **Pre-emption.** Tasks switch only inside delays and blocking calls, one tick
+  is one millisecond. Races between tasks cannot appear.
+- **The compiler and the target.** The host is 64-bit x86, the compiler is
+  Clang; the firmware is built by GCC for Xtensa. `long` and pointers differ in
+  size. The MP3 decoder uses its plain-C branch instead of the Xtensa one.
+- **The SD card and SPI.** Files come from a folder, listed in name order.
+- **The network.** Every connection attempt fails.
+- **The chips**, as before: models written from the documents.
+- A sketch keeps its state in globals, so one process runs one firmware
+  instance; `check_native.py` starts a process per scenario.
+- The stub layer covers what this sketch and these libraries use. Another
+  sketch will probably need more of the Arduino API; another library needs an
+  entry in `LIBRARIES` in `native/build.py`. Only Windows was tried.
 
 ## Using the models in your own tests
 
@@ -156,7 +228,9 @@ Read this before trusting a green test run.
   assumes 16-bit samples go to the top of 32-bit slots and that the clocks stop
   when nothing is playing. Volume below maximum is a plain linear gain.
 - The firmware port is a translation by hand. A bug in the C++ that the port
-  does not repeat stays invisible, and the port can have bugs of its own.
+  does not repeat stays invisible, and the port can have bugs of its own. The
+  host build of the real C++ removes this limitation and has its own, listed in
+  [Running the real C++](#running-the-real-c).
 
 ## Layout
 
@@ -164,8 +238,9 @@ Read this before trusting a green test run.
 src/nfc_audio_emu/pn532/      frame.py  device.py  field.py
 src/nfc_audio_emu/pcm5102a/   device.py  i2s.py
 src/nfc_audio_emu/host/       arduino.py  adafruit_pn532.py  audio_i2s.py
-src/nfc_audio_emu/            clock.py  wav.py
-examples/evo_player/          player.py  rig.py  run_scenario.py
+src/nfc_audio_emu/            clock.py  wav.py  native.py (loader of a host-built firmware)
+native/                       build.py  hoststubs/ (Arduino, FreeRTOS, I2S for the host)
+examples/evo_player/          player.py  rig.py  run_scenario.py  check_firmware.py  check_native.py
 tests/
 ```
 
@@ -176,8 +251,12 @@ MIT, see [LICENSE](LICENSE).
 ## По-русски
 
 Программные модели считывателя **NXP PN532** (I2C) и ЦАП **TI PCM5102A** (I2S)
-для проверки логики прошивок ESP32 на компьютере, без железа. Чистый Python
-3.10+, только стандартная библиотека, ставить ничего не нужно.
+для проверки прошивок ESP32 на компьютере, без железа. Модели — чистый Python
+3.10+, только стандартная библиотека.
+
+Прошивку можно гонять двумя способами: как порт её логики на Python (ставить
+ничего не нужно) или как **настоящий код C++ скетча и его библиотек, собранный
+для компьютера** (нужен компилятор C++, например `pip install ziglang`).
 
 ```
 python -m unittest discover -s tests          # все тесты
@@ -200,9 +279,18 @@ python examples/evo_player/run_scenario.py    # метка появилась ->
 
 Чего нет и что важно знать:
 
-- Настоящий код C++ здесь не исполняется: логика прошивки переносится на
-  Python вручную. Проверяются автомат состояний, последовательности команд,
-  тайм-ауты и путь звуковых данных, но не сам C++, не библиотеки и не RTOS.
+- В порте на Python код C++ не исполняется: проверяются автомат состояний,
+  последовательности команд, тайм-ауты и путь звуковых данных.
+- Сборка настоящего кода (`native/`, `examples/evo_player/check_native.py`)
+  исполняет неизменённый скетч, Adafruit PN532 и весь класс `Audio` из
+  ESP32-audioI2S с настоящими декодерами; заглушки — только `Wire`, `SD`,
+  выводы, FreeRTOS и драйвер I2S. Выход драйвера I2S сравнивается с
+  декодированием того же файла в ffmpeg бит в бит. Сам скетч и библиотеки в
+  репозитории не лежат, пути к ним задаются параметрами; без компилятора и
+  путей эти тесты пропускаются.
+- Сборка для компьютера не показывает скорость процессора, вытеснение задач,
+  нехватку памяти и стека, работу карты по SPI и отличия компилятора GCC для
+  Xtensa. Подробно — в разделе [Running the real C++](#running-the-real-c).
 - С реальными микросхемами модели не сверялись. Все задержки и пороги
   (`Pn532Timing`, `Pcm5102aConfig`) — правдоподобные заготовки; их нужно
   сверить с документацией или измерить. Выводы, зависящие от этих чисел, — это

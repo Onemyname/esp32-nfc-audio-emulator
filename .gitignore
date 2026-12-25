@@ -6,3 +6,5 @@ build/
 dist/
 /out/
 *.wav
+.venv-zig/
+/build/
