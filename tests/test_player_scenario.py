@@ -30,8 +30,8 @@ class TagOnPlaysOffStops(unittest.TestCase):
         rig = self.run_scenario()
         player, dac = rig.player, rig.dac
 
-        player.run_until(900)                         # nothing on the platter yet
-        self.assertFalse(player.motor_on)
+        player.run_until(900)                         # nothing on the platter yet: the search turn runs
+        self.assertTrue(player.searching and player.motor_on)
         self.assertEqual(dac.frames_received, 0)
         self.assertIs(dac.state, DacState.STANDBY)
 
@@ -81,7 +81,7 @@ class TagOnPlaysOffStops(unittest.TestCase):
         rig = self.run_scenario()
         rig.player.run_until(20000)
         duty = rig.pn532.rf_on_time_us() / rig.board.clock.now_us
-        self.assertLess(duty, 0.25)
+        self.assertLess(duty, 0.6)
         self.assertFalse(rig.pn532.rf_on)
 
     def test_field_stays_on_without_field_save(self):
@@ -132,8 +132,9 @@ class OtherPaths(unittest.TestCase):
         sent_first = rig.audio.played[0][1]
         self.assertTrue(rig.dac.compare(first[:sent_first] + second[:rig.dac.frames_received - sent_first], bits=16))
 
-    def test_volume_button_and_saved_volume(self):
-        rig = build_rig(TagField(), {})
+    def test_volume_button_while_playing_and_saved_volume(self):
+        files = album_files(UID, "/album", {"01 a.wav": tone(RATE, 10, 440.0)}, RATE)
+        rig = build_rig(TagField().add(Tag.ntag21x(UID)), files)
         rig.board.prefs["vol"] = 10
         rig.board.inputs[PIN_VOL_DOWN] = lambda: not 1000 <= rig.board.clock.now_ms < 1400
         rig.player.setup()
@@ -141,14 +142,47 @@ class OtherPaths(unittest.TestCase):
         self.assertIn(rig.player.volume, (7, 8))        # one step per 150 ms while held
         self.assertEqual(rig.board.prefs["vol"], rig.player.volume)
 
-    def test_slow_reader_answer_makes_the_player_deaf(self):
-        """What-if: an activation attempt longer than the 60 ms read time-out."""
-        files = album_files(UID, "/album", {"01 a.wav": tone(RATE, 1, 440.0)}, RATE)
-        rig = build_rig(TagField().add(Tag.ntag21x(UID)), files, timing=Pn532Timing(attempt_ms=80))
+    def test_search_turn_at_start_and_on_a_button(self):
+        """A record put on a standing platter with its tag away from the antenna
+        is found by one search turn."""
+        files = album_files(UID, "/album", {"01 a.wav": tone(RATE, 30, 440.0)}, RATE)
+        # the tag passes the antenna only while the motor runs
+        rig = build_rig(TagField(), files)
+        turning = lambda t: rig.player.motor_on and rotating(4.3, 0.1, phase_s=2.0)(t)
+        present = {"on": False}
+        rig.pn532.field.add(Tag.ntag21x(UID), lambda t: present["on"] and turning(t))
+        rig.board.inputs[PIN_VOL_DOWN] = lambda: not 20_000 <= rig.board.clock.now_ms < 20_100
         rig.player.setup()
-        rig.player.run_until(3000)
-        self.assertEqual(rig.player.polls_found, 0)
-        self.assertFalse(rig.player.motor_on)
+        self.assertTrue(rig.player.motor_on)            # search turn after power-up
+        rig.player.run_until(6000)
+        self.assertFalse(rig.player.motor_on)           # nothing found: platter stands again
+        present["on"] = True                            # record put on, tag not over the antenna
+        rig.player.run_until(19_000)
+        self.assertEqual(rig.player.current_uid, "")
+        rig.player.run_until(26_000)                    # button at 20 s starts a search turn
+        self.assertEqual(rig.player.current_uid, UID)
+        self.assertTrue(rig.audio.running)
+        self.assertEqual(rig.board.prefs.get("vol"), None)   # the press did not change the volume
+
+    def test_record_coming_back_goes_on_with_the_same_track(self):
+        a, b = tone(RATE, 3, 440.0), tone(RATE, 60, 880.0)
+        files = album_files(UID, "/album", {"01 a.wav": a, "02 b.wav": b}, RATE)
+        field = TagField().add(Tag.ntag21x(UID), lambda t: t < 5 or t > 30)
+        rig = build_rig(field, files)
+        rig.player.setup()
+        rig.player.run_until(35_000)
+        self.assertEqual(lines(rig)[1:], ["track 1/2 /album/01 a.wav", "track 2/2 /album/02 b.wav",
+                                          "record removed", "track 2/2 /album/02 b.wav"])
+
+    def test_longer_read_time_out_tolerates_a_slow_reader(self):
+        """What-if: one activation attempt takes 80 ms."""
+        files = album_files(UID, "/album", {"01 a.wav": tone(RATE, 1, 440.0)}, RATE)
+        for first_version, found in ((True, False), (False, True)):
+            rig = build_rig(TagField().add(Tag.ntag21x(UID)), files, timing=Pn532Timing(attempt_ms=80),
+                            first_version=first_version)
+            rig.player.setup()
+            rig.player.run_until(3000)
+            self.assertEqual(rig.player.polls_found > 0, found, f"first_version={first_version}")
 
     def test_low_battery_goes_to_sleep_and_mutes_first(self):
         files = album_files(UID, "/album", {"01 a.wav": tone(RATE, 60, 440.0)}, RATE)
@@ -162,19 +196,27 @@ class OtherPaths(unittest.TestCase):
         self.assertFalse(rig.dac.xsmt)
         self.assertFalse(rig.dac.output_enabled)
 
-    def test_reader_does_not_sleep_after_power_down_without_reading_the_answer(self):
-        """The sleep path sends PowerDown but leaves the response unread.  In
-        both readings of the manual that the model offers, the PN532 is awake
-        afterwards.  This pins down what the model says; it is not measured."""
+    def idle_sleep(self, **kwargs):
+        rig = build_rig(TagField(), {}, **kwargs)
+        rig.player.IDLE_SLEEP_MS = 8000
+        rig.player.setup()
+        with self.assertRaises(DeepSleep):
+            rig.player.run_until(20000)
+        self.assertEqual(rig.board.sleep_reason, "idle")
+        rig.board.delay(100)
+        _ = rig.pn532.irq                              # sampling the pin lets the model move on
+        return rig
+
+    def test_reader_sleeps_after_power_down_when_the_answer_is_read(self):
+        rig = self.idle_sleep()
+        self.assertTrue(rig.pn532.powered_down)
+        self.assertFalse(rig.pn532.rf_on)
+
+    def test_first_version_left_the_reader_awake(self):
+        """PowerDown without reading the response: awake in both readings of
+        the manual that the model offers.  Model behaviour, not a measurement."""
         for needs_read in (True, False):
-            rig = build_rig(TagField(), {}, timing=Pn532Timing(power_down_needs_read=needs_read))
-            rig.player.IDLE_SLEEP_MS = 2000
-            rig.player.setup()
-            with self.assertRaises(DeepSleep):
-                rig.player.run_until(5000)
-            self.assertEqual(rig.board.sleep_reason, "idle")
-            rig.board.delay(100)
-            _ = rig.pn532.irq                      # sampling the pin lets the model move on
+            rig = self.idle_sleep(first_version=True, timing=Pn532Timing(power_down_needs_read=needs_read))
             self.assertFalse(rig.pn532.powered_down, f"power_down_needs_read={needs_read}")
 
 

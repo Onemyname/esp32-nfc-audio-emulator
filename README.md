@@ -7,7 +7,7 @@ Software models of two chips that often sit next to an ESP32 in NFC audio player
 
 They let you test the logic of a firmware (what it sends to the reader, how it
 reacts to tags, what exactly reaches the DAC) on a PC, with virtual time and
-without any hardware. Pure Python 3.9+, standard library only, nothing to install.
+without any hardware. Pure Python 3.10+, standard library only, nothing to install.
 
 ```
 python -m unittest discover -s tests          # all tests, about 3 seconds
@@ -73,10 +73,12 @@ check the C++ itself, the compiler, RTOS task timing, or the libraries.
 PCM5102A, microSD, turntable motor). `run_scenario.py` prints the serial log,
 the DAC events and a summary, and exits with 0 only if the stream received by
 the DAC equals the file on the card bit for bit.
-`check_firmware.py` runs seven checks of the same logic (start-up, album order,
+`check_firmware.py` runs eight checks of the same logic (start-up, album order,
 a tag on a turning platter with different periods and window widths, unknown
-tag, RF field handling, sleep paths, bit-exact audio) and prints a verdict for
-each; it takes a few minutes.
+tag, RF field handling, sleep paths, bit-exact audio, a record on a standing
+platter) and prints a verdict for
+each; it takes a few minutes. `--first-version` runs the logic as it was before
+the fixes those checks led to.
 
 The C-language Wokwi chips and a host build of real sketches are possible next
 steps; they are not part of this repository.
@@ -175,7 +177,7 @@ MIT, see [LICENSE](LICENSE).
 
 Программные модели считывателя **NXP PN532** (I2C) и ЦАП **TI PCM5102A** (I2S)
 для проверки логики прошивок ESP32 на компьютере, без железа. Чистый Python
-3.9+, только стандартная библиотека, ставить ничего не нужно.
+3.10+, только стандартная библиотека, ставить ничего не нужно.
 
 ```
 python -m unittest discover -s tests          # все тесты

@@ -7,7 +7,7 @@ name = "nfc-audio-emu"
 version = "0.1.0"
 description = "Software models of the NXP PN532 (I2C) and TI PCM5102A (I2S) for testing firmware logic without hardware"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = []
 

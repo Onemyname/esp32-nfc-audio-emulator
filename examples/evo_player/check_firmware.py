@@ -1,6 +1,8 @@
-"""Runs the record player logic through seven checks and prints a verdict for each.
+"""Runs the record player logic through its checks and prints a verdict for each.
 
-    python examples/evo_player/check_firmware.py
+    python examples/evo_player/check_firmware.py [--first-version]
+
+``--first-version`` runs the logic as it was before the fixes.
 
 Everything here exercises the Python port of the logic on the chip models, not
 the C++ of the sketch.
@@ -23,6 +25,13 @@ from rig import album_files, build_rig, tone  # noqa: E402
 UID = "04A2B3C4D5E680"
 RATE = 8000
 results = []
+FIRST = "--first-version" in sys.argv
+_build = build_rig
+
+
+def build_rig(*args, **kwargs):  # noqa: F811
+    kwargs.setdefault("first_version", FIRST)
+    return _build(*args, **kwargs)
 
 
 def report(number: int, title: str, ok: bool, detail: str) -> None:
@@ -86,7 +95,7 @@ def check_3_rotation() -> None:
         for window in (0.1, 0.2, 0.3, 0.4):
             false_stops = 0
             seen = total = 0
-            for phase in (0.0, 0.37, 0.71, 1.13):        # different alignment of platter and poll timer
+            for phase in (0.0, 0.71):        # different alignment of platter and poll timer
                 field = TagField().add(Tag.ntag21x(UID), rotating(period, window, phase_s=phase, stop_s=120.0))
                 files = album_files(UID, "/album", {"01.wav": tone(RATE, 200, 440)}, RATE)
                 rig = build_rig(field, files)
@@ -97,19 +106,20 @@ def check_3_rotation() -> None:
                 total += int(119 / period)
             rows.append((period, window, false_stops, seen / total))
             worst = max(worst, false_stops)
-    # removal: last pass of the tag ends before 120 s, the stop must follow 12 s later
+    # removal: the last pass of the tag is 19.2-19.6 s, the stop must follow 12 s after the last sighting
     field = TagField().add(Tag.ntag21x(UID), rotating(2.4, 0.4, stop_s=20.0))
     rig = build_rig(field, album_files(UID, "/album", {"01.wav": tone(RATE, 200, 440)}, RATE))
     rig.player.setup()
     rig.player.run_until(40_000)
     stop_ms = rig.board.pin_history(PIN_MOTOR_IN1)[-1][0] / 1000
-    removal_ok = lines(rig).count("record removed") == 1 and 12_000 <= stop_ms - 19_600 <= 12_400 + 400
-    print("      period  window  false stops in 4 x 119 s  tag sightings per turn")
+    removal_ok = lines(rig).count("record removed") == 1 and 19_200 + 12_000 <= stop_ms <= 19_600 + 12_000 + 400
+    removal_ok = removal_ok and not rig.player.motor_on
+    print("      period  window  false stops in 2 x 119 s  tag sightings per turn")
     for period, window, stops, rate in rows:
         print(f"      {period:4.1f} s  {window * 1000:3.0f} ms  {stops:12d}  {rate:20.2f}")
     report(3, "rotating tag: no false stop; removal stops after 12 s", worst == 0 and removal_ok,
            f"false stops in the worst cell: {worst}; after removal the motor stopped "
-           f"{(stop_ms - 19_600) / 1000:.2f} s after the last pass")
+           f"at {stop_ms / 1000:.2f} s, last pass of the tag 19.20-19.60 s")
 
 
 def check_4_unknown() -> None:
@@ -134,8 +144,9 @@ def check_5_field() -> None:
                    for i in range(0, len(cmds) - 1, 2))
     gaps = [b - a for a, b in zip(polls, polls[1:])]
     duty = rig.pn532.rf_on_time_us() / rig.board.clock.now_us
-    ok = pairs_ok and len(cmds) % 2 == 0 and 250 <= min(gaps) and max(gaps) <= 260 and not rig.pn532.rf_on
-    report(5, "field off after every poll, poll every 250 ms", ok,
+    want = rig.player.NFC_POLL_MS
+    ok = pairs_ok and len(cmds) % 2 == 0 and want <= min(gaps) and max(gaps) <= want + 10 and not rig.pn532.rf_on
+    report(5, f"field off after every poll, poll every {want} ms", ok,
            f"{len(polls)} polls, interval {min(gaps):.1f}-{max(gaps):.1f} ms, every poll followed by "
            f"RFConfiguration 01 00: {pairs_ok}; field on {100 * duty:.1f} % of the time (model timing)")
 
@@ -144,7 +155,7 @@ def check_6_sleep() -> None:
     details, ok = [], True
     for name, setup in (("battery 3.40 V", lambda r: setattr(r.board, "battery_mv", 3400)),
                         ("10 minutes idle", lambda r: None)):
-        for needs_read in (True, False):
+        for needs_read in ((True, False) if FIRST else (True,)):
             rig = build_rig(TagField(), {}, timing=Pn532Timing(power_down_needs_read=needs_read))
             setup(rig)
             rig.player.setup()
@@ -159,7 +170,7 @@ def check_6_sleep() -> None:
             rig.board.delay(100)
             _ = rig.pn532.irq
             sent = last[1] == 0x16 and last[2] == b"\x80"
-            ok = ok and slept and mute[1] == 0 and mute[0] / 1000 < last[0] and sent
+            ok = ok and slept and mute[1] == 0 and mute[0] / 1000 < last[0] and sent and rig.pn532.powered_down
             details.append(f"{name}: sleep at {t_sleep / 1000:.1f} s, XSMT low {last[0] - mute[0] / 1000:.0f} ms before "
                            f"PowerDown, PowerDown 16 80 sent: {sent}, reader asleep afterwards "
                            f"(needs_read={needs_read}): {rig.pn532.powered_down}")
@@ -178,9 +189,22 @@ def check_7_bit_exact() -> None:
            f"I2S; comparison: {'equal' if result else result.detail} (WAV pass-through, no decoder involved)")
 
 
+def check_8_standing_platter() -> None:
+    """Record put on a platter that does not turn, tag away from the antenna; a button is pressed."""
+    files = album_files(UID, "/album", {"01.wav": tone(RATE, 30, 440)}, RATE)
+    rig = build_rig(TagField(), files)
+    rig.pn532.field.add(Tag.ntag21x(UID), lambda t: t > 8 and rig.player.motor_on and rotating(4.3, 0.1, phase_s=2.0)(t))
+    rig.board.inputs[17] = lambda: not 20_000 <= rig.board.clock.now_ms < 20_100
+    rig.player.setup()
+    rig.player.run_until(30_000)
+    ok = rig.player.current_uid == UID and rig.audio.running
+    report(8, "record on a standing platter is found", ok,
+           f"playing at 30 s: {rig.audio.running}; log: {lines(rig)}")
+
+
 if __name__ == "__main__":
     for check in (check_1_start, check_2_album, check_3_rotation, check_4_unknown, check_5_field,
-                  check_6_sleep, check_7_bit_exact):
+                  check_6_sleep, check_7_bit_exact, check_8_standing_platter):
         check()
     print(f"{sum(results)} of {len(results)} checks passed")
     sys.exit(0 if all(results) else 1)

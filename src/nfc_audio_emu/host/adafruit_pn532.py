@@ -52,6 +52,11 @@ class AdafruitPn532:
         raw = self.board.i2c.read(self.address, count + 1)   # leading status byte
         return raw[1:] if raw is not None else bytes([0xFF]) * count
 
+    def read_data(self, count: int) -> bytes:
+        """Plain I2C read of a waiting frame (status byte dropped), as a sketch
+        would do with Wire.requestFrom()."""
+        return self._read_data(count)
+
     def send_command_check_ack(self, cmd: bytes, timeout_ms: int = 100) -> bool:
         """Send, wait for and check the ACK, then wait until the response is ready.
         The response itself is left in the PN532."""

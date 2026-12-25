@@ -30,7 +30,7 @@ class Rig:
 
 
 def build_rig(tag_field: TagField, files: Dict[str, bytes], *, pins: bool = False,
-              timing: Optional[Pn532Timing] = None) -> Rig:
+              timing: Optional[Pn532Timing] = None, first_version: bool = False) -> Rig:
     board = Board()
     board.files.update(files)
     pn532 = Pn532(board.clock, tag_field, timing)
@@ -38,7 +38,8 @@ def build_rig(tag_field: TagField, files: Dict[str, bytes], *, pins: bool = Fals
     dac = Pcm5102a(xsmt=False)
     board.watch(PIN_DAC_MUTE, lambda level, t_us: dac.set_xsmt(bool(level), t_us * 1000))
     audio = AudioI2s(board, dac, pins=pins)
-    player = EvoPlayer(board, AdafruitPn532(board), audio)
+    make = EvoPlayer.first_version if first_version else EvoPlayer
+    player = make(board, AdafruitPn532(board), audio)
     return Rig(board, pn532, dac, audio, player)
 
 

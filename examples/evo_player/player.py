@@ -30,9 +30,12 @@ class FatalError(Exception):
 
 class EvoPlayer:
     TAG_LOST_MS = 12000        # the tag passes the antenna once per turn: wait several turns
-    NFC_POLL_MS = 250
-    NFC_READ_TIMEOUT_MS = 60
+    NFC_POLL_MS = 80           # shorter than the shortest pass of the tag over the antenna
+    NFC_READ_TIMEOUT_MS = 100
     NFC_FIELD_SAVE = True      # switch the RF field off between polls
+    SEARCH_SPIN_MS = 5000      # one full turn of the slowest platter; 0 = never spin to look for a tag
+    RESUME_MS = 120000         # same record back within this time: go on with the same track; 0 = off
+    READ_POWERDOWN_RESPONSE = True
     IDLE_SLEEP_MS = 10 * 60 * 1000
     BATTERY_EMPTY_V = 3.50
 
@@ -47,10 +50,47 @@ class EvoPlayer:
         self._last_poll = self._last_button = self._last_battery = self._last_active = 0
         self.polls = 0
         self.polls_found = 0
+        self.searching = False
+        self._search_until = 0
+        self._resume_uid = ""
+        self._resume_track = 0
+        self._resume_ms = 0
+        self._last_unknown = ""
+
+    @classmethod
+    def first_version(cls, *args) -> "EvoPlayer":
+        """The logic as it was before the fixes, for comparison runs."""
+        player = cls(*args)
+        player.NFC_POLL_MS, player.NFC_READ_TIMEOUT_MS = 250, 60
+        player.SEARCH_SPIN_MS = player.RESUME_MS = 0
+        player.READ_POWERDOWN_RESPONSE = False
+        return player
 
     # ---- helpers of the sketch ----
     def rf_field_off(self) -> None:
         self.nfc.send_command_check_ack(bytes([COMMAND_RFCONFIGURATION, 0x01, 0x00]), 50)
+
+    def read_tag(self) -> str:
+        """One InListPassiveTarget; the answer is read and checked here, so a
+        damaged length byte cannot run past the buffer.  Returns the UID or ""."""
+        if not self.nfc.send_command_check_ack(bytes([0x4A, 1, PN532_MIFARE_ISO14443A]), self.NFC_READ_TIMEOUT_MS):
+            return ""
+        r = self.nfc.read_data(24)
+        if r[5] != 0xD5 or r[6] != 0x4B or r[7] != 1:
+            return ""
+        length = r[12]
+        if length not in (4, 7, 10):
+            return ""
+        return r[13:13 + length].hex().upper()
+
+    def start_search(self) -> None:
+        """Turn the platter for one revolution so a tag lying away from the antenna comes round."""
+        if not self.SEARCH_SPIN_MS:
+            return
+        self.current_uid = ""
+        self.searching = True
+        self._search_until = self.board.millis() + self.SEARCH_SPIN_MS
+        self.motor(True)
 
     def dac_mute(self, mute: bool) -> None:
         self.board.digital_write(PIN_DAC_MUTE, LOW if mute else HIGH)
@@ -107,7 +147,8 @@ class EvoPlayer:
         self.stop_all()
         self.dac_mute(True)
         self.board.delay(150)
-        self.nfc.send_command_check_ack(bytes([COMMAND_POWERDOWN, 0x80]), 50)
+        if self.nfc.send_command_check_ack(bytes([COMMAND_POWERDOWN, 0x80]), 50) and self.READ_POWERDOWN_RESPONSE:
+            self.nfc.read_data(10)             # the reader goes to sleep only after the answer is taken
         self.board.deep_sleep(why)
 
     # ---- setup() ----
@@ -133,6 +174,7 @@ class EvoPlayer:
         self.audio.set_volume(self.volume)
         self.dac_mute(False)
         board.println("ready: put a record on")
+        self.start_search()
 
     def _on_eof(self) -> None:
         self.track_ended = True
@@ -145,27 +187,40 @@ class EvoPlayer:
         if now - self._last_poll >= self.NFC_POLL_MS:
             self._last_poll = now
             self.polls += 1
-            uid = self.nfc.read_passive_target_id(PN532_MIFARE_ISO14443A, self.NFC_READ_TIMEOUT_MS)
+            u = self.read_tag()
             if self.NFC_FIELD_SAVE:
                 self.rf_field_off()
-            if uid is not None:
+            if u:
                 self.polls_found += 1
-                u = uid.hex().upper()
                 self.last_seen_ms = board.millis()
                 if u != self.current_uid:              # a new record
                     self.stop_all()
+                    self.searching = False
                     folder = self.folder_for_uid(u)
                     if folder and self.load_album(folder):
                         self.current_uid = u
                         self.motor(True)
-                        self.play_track(0)
+                        resume = (self.RESUME_MS and u == self._resume_uid
+                                  and board.millis() - self._resume_ms < self.RESUME_MS
+                                  and self._resume_track < len(self.tracks))
+                        self.play_track(self._resume_track if resume else 0)
+                        self._resume_uid = ""
                     else:
                         board.println(f"tag {u} is not bound to an album")
-                        self.remember_unknown(u)
+                        if u != self._last_unknown:
+                            self.remember_unknown(u)
+                            self._last_unknown = u
                         self.current_uid = u
+
+        if self.searching and board.millis() > self._search_until:
+            self.searching = False
+            if self.track_index < 0:
+                self.motor(False)
 
         if self.current_uid and board.millis() - self.last_seen_ms > self.TAG_LOST_MS:
             board.println("record removed")
+            if self.track_index >= 0:                  # remember where we were in case it comes back
+                self._resume_uid, self._resume_track, self._resume_ms = self.current_uid, self.track_index, board.millis()
             self.stop_all()
 
         if self.track_ended and self.track_index >= 0:
@@ -175,15 +230,18 @@ class EvoPlayer:
                 board.println("album finished")
                 self.track_index = -1
                 self.track_ended = False
+                self._resume_uid = ""
                 self.motor(False)
 
         if now - self._last_button >= 150:
-            if board.digital_read(PIN_VOL_UP) == LOW:
-                self.set_volume(self.volume + 1)
+            up, down = board.digital_read(PIN_VOL_UP) == LOW, board.digital_read(PIN_VOL_DOWN) == LOW
+            if up or down:
                 self._last_button = self._last_active = now
-            elif board.digital_read(PIN_VOL_DOWN) == LOW:
-                self.set_volume(self.volume - 1)
-                self._last_button = self._last_active = now
+                if self.track_index < 0 and self.SEARCH_SPIN_MS:
+                    if not self.searching:             # nothing plays: a button looks for a record
+                        self.start_search()
+                else:
+                    self.set_volume(self.volume + (1 if up else -1))
 
         if now - self._last_battery >= 30000:
             self._last_battery = now
